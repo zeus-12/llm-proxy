@@ -216,6 +216,8 @@ enum ClaudeBackend {
         code fences — in exactly this shape:
         {"tool_calls": [{"name": "<directive_name>", "arguments": { <arguments matching the directive's JSON Schema> }}]}
         Include multiple entries in the array to invoke several directives at once.
+        This JSON is the only way to request a directive, also after a result \
+        reports an error.
 
         The external system performs each action and returns the result on a later \
         turn as a line like "Tool result (for tool_call_id ...): ..." — use those \
