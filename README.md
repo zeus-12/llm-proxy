@@ -9,6 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/zeus-12/llm-proxy/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/zeus-12/llm-proxy?color=1f6feb&label=release"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1f6feb"></a>
   <img alt="macOS 14 or later" src="https://img.shields.io/badge/macOS-14%2B-1f6feb">
 </p>
 
@@ -67,3 +68,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - [Caveats](docs/caveats.md): terms of service, token use and how it differs from the hosted APIs
 - [Development](docs/development.md): notes for working on it, and releasing
 - [The agentic coding rabbit hole](https://vishnuu.com/blog/the-agent-coding-rabbit-hole#llm-proxy): the blog post LLM Proxy is part of
+
+## License
+
+[MIT](LICENSE)
