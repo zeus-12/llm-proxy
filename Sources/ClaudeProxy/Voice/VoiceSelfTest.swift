@@ -17,6 +17,7 @@ enum VoiceSelfTest {
         }
 
         accumulator(check)
+        upstreamEnd(check)
         framing(check)
         handshake(check)
         listenParams(check)
@@ -27,8 +28,6 @@ enum VoiceSelfTest {
         print(failures == 0 ? "PASS — all checks passed" : "FAIL — \(failures) check(s) failed")
         return failures == 0
     }
-
-    // MARK: - TranscriptAccumulator
 
     private static func accumulator(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — TranscriptAccumulator")
@@ -87,7 +86,34 @@ enum VoiceSelfTest {
         }
     }
 
-    // MARK: - WebSocket framing
+    private static func upstreamEnd(_ check: (String, Bool) -> Void) {
+        print("VoiceSelfTest — how a Claude session ended")
+        func error(_ code: URLSessionWebSocketTask.CloseCode, closeStreamSent: Bool = true,
+                   status: Int? = 101, heardSpeech: Bool = false) -> VoiceUpstreamError? {
+            VoiceUpstreamEnd(closeStreamSent: closeStreamSent, closeCode: code,
+                             httpStatus: status, heardSpeech: heardSpeech).error
+        }
+        check("1000 after CloseStream is complete", error(.normalClosure) == nil)
+        check("1001 after CloseStream with no speech heard is complete", error(.goingAway) == nil)
+        check("1001 after speech is a lost connection",
+              error(.goingAway, heardSpeech: true) == .disconnected)
+        check("any close before CloseStream is a lost connection",
+              error(.normalClosure, closeStreamSent: false) == .disconnected)
+        check("a drop without a close frame is a lost connection", error(.invalid) == .disconnected)
+        check("1011 is a lost connection", error(.internalServerError) == .disconnected)
+        check("a refused upgrade reports its status",
+              error(.invalid, closeStreamSent: false, status: 401) == .rejected(status: 401))
+
+        check("TranscriptError carries Claude's reason",
+              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit",
+                                             "description": "Too many active sessions."])
+                  == .refused("Too many active sessions."))
+        check("TranscriptError without a description falls back to its code",
+              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit"])
+                  == .refused("rate_limit"))
+        check("transcript text is not a refusal",
+              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptText", "data": "hi"]) == nil)
+    }
 
     /// Builds a client-to-server frame, which RFC 6455 requires to be masked.
     private static func clientFrame(opcode: UInt8, payload: Data,
@@ -189,8 +215,6 @@ enum VoiceSelfTest {
         }
     }
 
-    // MARK: - Handshake
-
     private static func handshake(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — WebSocket handshake")
         // The worked example from RFC 6455 §1.3.
@@ -214,8 +238,6 @@ enum VoiceSelfTest {
         let plain = HTTPRequest.parse(Data("GET / HTTP/1.1\r\nHost: x\r\n\r\n".utf8))
         check("plain GET is not an upgrade", plain.map(WebSocketHandshake.isUpgrade) == false)
     }
-
-    // MARK: - Listen params
 
     private static func listenParams(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — Deepgram listen params")
@@ -251,8 +273,6 @@ enum VoiceSelfTest {
         check("bare path splits", bare == "/listen" && empty.isEmpty)
     }
 
-    // MARK: - Audio clock
-
     private static func clock(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — AudioClock")
         var clock = AudioClock()
@@ -270,8 +290,6 @@ enum VoiceSelfTest {
               second.start == 1.0 && second.end == 1.5)
         check("segment start tracks the close", clock.segmentStart == 1.5)
     }
-
-    // MARK: - PCM conversion
 
     private static func pcm(_ samples: [Int16]) -> Data {
         samples.withUnsafeBytes { Data($0) }
@@ -331,8 +349,6 @@ enum VoiceSelfTest {
             check("resampled stream halves the sample count", abs(outSamples - 16000) < 64)
         }
     }
-
-    // MARK: - Deepgram messages
 
     private static func decode(_ json: String) -> [String: Any]? {
         guard let data = json.data(using: .utf8) else { return nil }

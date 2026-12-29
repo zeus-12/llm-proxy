@@ -216,6 +216,8 @@ enum APIKey {
         return difference == 0
     }
 
+    static let queryNames = ["token", "api_key", "key"]
+
     static func presented(headers: [String: String], query: [String: String] = [:]) -> String? {
         if let authorization = headers["authorization"] {
             let parts = authorization.split(separator: " ", maxSplits: 1).map(String.init)
@@ -235,7 +237,7 @@ enum APIKey {
             }
             if parts.count >= 2, parts[0].lowercased() == "token" { return parts[1] }
         }
-        for name in ["token", "api_key", "key"] {
+        for name in queryNames {
             if let value = query[name], !value.isEmpty { return value }
         }
         return nil

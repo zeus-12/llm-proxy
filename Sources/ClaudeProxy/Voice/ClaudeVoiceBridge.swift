@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// One live transcription session against Claude's speech-to-text WebSocket
 /// (Deepgram nova-3 behind the Claude Code subscription OAuth token). Audio is
@@ -9,15 +10,21 @@ import Foundation
 /// the Keychain token — the TypeWhisper plugin no longer talks to Claude
 /// directly; it streams to the proxy's local WebSocket, which drives this bridge.
 final class ClaudeVoiceBridge {
+    /// The longest Claude may go without a sign of life once the audio has ended.
+    private static let stallLimit: Duration = .seconds(10)
+
     private let ws: URLSessionWebSocketTask
     private let audio: AsyncStream<Data>
     private let audioIn: AsyncStream<Data>.Continuation
     private var sendTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
 
-    // Touched only by `receiveLoop` (a single task); `finish()` reads the final
-    // transcript after awaiting that task, so no locking is needed.
-    private var accumulator = TranscriptAccumulator()
+    private struct Progress {
+        var closeStreamSent = false
+        var stalled = false
+        var lastActivity = ContinuousClock.now
+    }
+    private let progress = OSAllocatedUnfairLock(initialState: Progress())
 
     /// Called with the progressive cumulative transcript as it grows
     /// (background thread). Used by the legacy protocol, which has no notion of
@@ -29,12 +36,16 @@ final class ClaudeVoiceBridge {
     /// Fires alongside `onInterim`, not instead of it.
     var onEvent: ((TranscriptEvent) -> Void)?
 
-    /// Reads the Keychain token and prepares the Claude WebSocket. Throws if the
-    /// token can't be read (surfaced to the plugin as a protocol error).
+    /// Called once with the whole transcript, or why it is incomplete (background
+    /// thread). A failure can come before `finish()`.
+    var onEnd: ((Result<String, VoiceUpstreamError>) -> Void)?
+
     /// Identifies this bridge in the voice trace, so upstream messages can be
     /// matched to the client connection that caused them.
     private let tag: String
 
+    /// Reads the Keychain token and prepares the Claude WebSocket. Throws if the
+    /// token can't be read (surfaced to the client as a protocol error).
     init(tag: String = "----") throws {
         self.tag = tag
         let token = try ClaudeCredentials.accessToken()
@@ -60,12 +71,18 @@ final class ClaudeVoiceBridge {
         (audio, audioIn) = AsyncStream.makeStream(of: Data.self)
     }
 
-    /// Open the socket and start pumping. Must be called once before `sendAudio`.
-    func start() async {
+    /// Open the socket and start pumping. Must be called once, after the callbacks are set.
+    func start() {
         ws.resume()
-        try? await ws.send(.string(#"{"type":"KeepAlive"}"#))
-        sendTask = Task { [ws, audio] in
-            for await chunk in audio { try? await ws.send(.data(chunk)) }
+        sendTask = Task { [ws, audio, progress] in
+            try? await ws.send(.string(#"{"type":"KeepAlive"}"#))
+            for await chunk in audio {
+                guard (try? await ws.send(.data(chunk))) != nil else { return }
+                progress.withLock { $0.lastActivity = .now }
+            }
+            guard !Task.isCancelled else { return }
+            progress.withLock { $0.closeStreamSent = true }
+            try? await ws.send(.string(#"{"type":"CloseStream"}"#))
         }
         receiveTask = Task { [weak self] in await self?.receiveLoop() }
     }
@@ -75,40 +92,85 @@ final class ClaudeVoiceBridge {
         audioIn.yield(pcm)
     }
 
-    /// Stop sending audio, flush to Claude, and return the final transcript.
-    func finish() async -> String {
+    func keepAlive() {
+        Task { [ws] in try? await ws.send(.string(#"{"type":"KeepAlive"}"#)) }
+    }
+
+    /// Ends the audio. What is still queued is sent, then `onEnd` reports the result.
+    func finish() {
+        progress.withLock { $0.lastActivity = .now }
         audioIn.finish()
-        await sendTask?.value                 // all audio actually sent
-        try? await ws.send(.string(#"{"type":"CloseStream"}"#))
-        await receiveTask?.value              // server finished + closed
-        return accumulator.final
+        Task { [weak self] in await self?.disconnectWhenStalled() }
     }
 
     func cancel() {
-        audioIn.finish()
+        sendTask?.cancel()
         receiveTask?.cancel()
+        audioIn.finish()
         ws.cancel(with: .goingAway, reason: nil)
     }
 
+    private func disconnectWhenStalled() async {
+        while ws.state == .running {
+            let deadline = progress.withLock { $0.lastActivity } + Self.stallLimit
+            guard deadline <= .now else {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                continue
+            }
+            progress.withLock { $0.stalled = true }
+            ws.cancel()
+            return
+        }
+    }
+
     private func receiveLoop() async {
-        while true {
-            let message: URLSessionWebSocketTask.Message
-            do { message = try await ws.receive() } catch {
-                VoiceLog.write(tag, "upstream closed: \(error.localizedDescription)")
-                break
-            }
-            if case .string(let text) = message {
-                VoiceLog.write(tag, "upstream \(text)")
-            }
-            guard case .string(let text) = message,
-                  let data = text.data(using: .utf8),
+        var accumulator = TranscriptAccumulator()
+        var refusal: VoiceUpstreamError?
+        while refusal == nil, let message = await nextMessage() {
+            guard case .string(let text) = message else { continue }
+            VoiceLog.write(tag, "upstream \(text)")
+            guard let data = text.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
+            refusal = Self.refusal(in: obj)
             if let event = accumulator.handle(obj) {
                 onEvent?(event)
                 onInterim?(accumulator.interim)
             }
         }
+        guard !Task.isCancelled else { return }
+
+        let error = refusal ?? endError(heardSpeech: !accumulator.final.isEmpty)
+        VoiceLog.write(tag, "upstream ended: \(error?.localizedDescription ?? "complete")")
+        sendTask?.cancel()
+        ws.cancel()
+        onEnd?(error.map { .failure($0) } ?? .success(accumulator.final))
+    }
+
+    private func nextMessage() async -> URLSessionWebSocketTask.Message? {
+        do {
+            let message = try await ws.receive()
+            progress.withLock { $0.lastActivity = .now }
+            return message
+        } catch {
+            VoiceLog.write(tag, "upstream closed (\(ws.closeCode.rawValue)): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    static func refusal(in message: [String: Any]) -> VoiceUpstreamError? {
+        guard message["type"] as? String == "TranscriptError" else { return nil }
+        let reason = message["description"] as? String ?? message["error_code"] as? String
+        return .refused(reason ?? "no reason given")
+    }
+
+    private func endError(heardSpeech: Bool) -> VoiceUpstreamError? {
+        let progress = progress.withLock { $0 }
+        if progress.stalled { return .stalled }
+        return VoiceUpstreamEnd(closeStreamSent: progress.closeStreamSent,
+                                closeCode: ws.closeCode,
+                                httpStatus: (ws.response as? HTTPURLResponse)?.statusCode,
+                                heardSpeech: heardSpeech).error
     }
 }
