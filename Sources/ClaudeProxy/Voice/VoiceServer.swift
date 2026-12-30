@@ -488,7 +488,7 @@ private final class DeepgramVoiceSession {
     private func handle(_ event: TranscriptEvent) {
         switch event {
         case .segmentUpdated(let text):
-            emitHeldSegment(fromFinalize: false)
+            if !text.isEmpty { emitHeldSegment(fromFinalize: false) }
             currentSegment = text
             emitResults(text: text, start: clock.segmentStart, end: clock.position,
                         isFinal: false, fromFinalize: false)
