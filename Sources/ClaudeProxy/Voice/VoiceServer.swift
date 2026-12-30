@@ -123,14 +123,14 @@ private final class VoiceUpgrade {
         // opening a single socket unless the log distinguishes them.
         let tag = String(UUID().uuidString.prefix(4))
 
+        let (rawPath, query) = DeepgramListenParams.split(path: request.path)
         guard WebSocketHandshake.isUpgrade(request),
               let key = request.headers["sec-websocket-key"] else {
-            VoiceLog.write(tag, "rejected non-upgrade \(request.method) \(request.path)")
+            VoiceLog.write(tag, "rejected non-upgrade \(request.method) \(rawPath)")
             writeHTTPError("This endpoint expects a WebSocket upgrade request.")
             return
         }
 
-        let (rawPath, query) = DeepgramListenParams.split(path: request.path)
         VoiceLog.write(tag, "connect \(request.method) \(rawPath)")
 
         // CORS never applies to WebSockets: no preflight is sent, and a page can
@@ -251,9 +251,9 @@ private final class LegacyVoiceSession {
                 self.socket.sendText(Self.json(["type": "transcript", "text": text]))
             }
         }
-        bridge.onEnd = { [weak self] result in
+        bridge.onEnd = { [weak self] transcript, error in
             guard let self else { return }
-            self.queue.async { self.end(result) }
+            self.queue.async { self.end(transcript, error) }
         }
         socket.onBinary = { [weak self] pcm in
             self?.bridge?.sendAudio(pcm)
@@ -272,15 +272,18 @@ private final class LegacyVoiceSession {
         socket.start()
     }
 
-    private func end(_ result: Result<String, VoiceUpstreamError>) {
-        switch result {
-        case .success(let final):
-            socket.sendText(Self.json(["type": "final", "text": final]))
-            socket.close()
-        case .failure(let error):
-            socket.sendText(Self.json(["type": "error", "message": error.localizedDescription]))
-            socket.close(code: 1011, reason: "Transcription failed")
+    /// An incomplete transcript goes out before its error: clients that stop at the
+    /// first of the two keep what was heard.
+    private func end(_ transcript: String, _ error: VoiceUpstreamError?) {
+        if error == nil || !transcript.isEmpty {
+            socket.sendText(Self.json(["type": "final", "text": transcript]))
         }
+        guard let error else {
+            socket.close()
+            return
+        }
+        socket.sendText(Self.json(["type": "error", "message": error.localizedDescription]))
+        socket.close(code: 1011, reason: "Transcription failed")
     }
 
     private static func json(_ object: [String: Any]) -> String {
@@ -384,9 +387,9 @@ private final class DeepgramVoiceSession {
             guard let self else { return }
             self.queue.async { self.handle(event) }
         }
-        bridge.onEnd = { [weak self] result in
+        bridge.onEnd = { [weak self] _, error in
             guard let self else { return }
-            self.queue.async { self.bridgeEnded(result) }
+            self.queue.async { self.bridgeEnded(error) }
         }
         self.bridge = bridge
         bridge.start()
@@ -464,11 +467,11 @@ private final class DeepgramVoiceSession {
         bridge.finish()
     }
 
-    private func bridgeEnded(_ result: Result<String, VoiceUpstreamError>) {
+    private func bridgeEnded(_ error: VoiceUpstreamError?) {
         guard !ended else { return }
         bridge = nil
         settleSegment()
-        if case .failure(let error) = result {
+        if let error {
             fail(error)
             return
         }

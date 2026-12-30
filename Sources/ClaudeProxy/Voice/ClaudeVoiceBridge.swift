@@ -12,6 +12,8 @@ import os
 final class ClaudeVoiceBridge {
     /// The longest Claude may go without a sign of life once the audio has ended.
     private static let stallLimit: Duration = .seconds(10)
+    /// One second of audio. A send counts as life only once it is done, so a long clip goes in pieces.
+    private static let largestSend = 32_000
 
     private let ws: URLSessionWebSocketTask
     private let audio: AsyncStream<Data>
@@ -36,9 +38,9 @@ final class ClaudeVoiceBridge {
     /// Fires alongside `onInterim`, not instead of it.
     var onEvent: ((TranscriptEvent) -> Void)?
 
-    /// Called once with the whole transcript, or why it is incomplete (background
-    /// thread). A failure can come before `finish()`.
-    var onEnd: ((Result<String, VoiceUpstreamError>) -> Void)?
+    /// Called once with everything heard, and why it is incomplete if it is
+    /// (background thread). An error can come before `finish()`.
+    var onEnd: ((_ transcript: String, _ error: VoiceUpstreamError?) -> Void)?
 
     /// Identifies this bridge in the voice trace, so upstream messages can be
     /// matched to the client connection that caused them.
@@ -89,7 +91,9 @@ final class ClaudeVoiceBridge {
 
     /// Feed a chunk of 16 kHz mono linear16 PCM.
     func sendAudio(_ pcm: Data) {
-        audioIn.yield(pcm)
+        for start in stride(from: pcm.startIndex, to: pcm.endIndex, by: Self.largestSend) {
+            audioIn.yield(pcm[start..<min(start + Self.largestSend, pcm.endIndex)])
+        }
     }
 
     func keepAlive() {
@@ -126,6 +130,7 @@ final class ClaudeVoiceBridge {
     private func receiveLoop() async {
         var accumulator = TranscriptAccumulator()
         var refusal: VoiceUpstreamError?
+        var saysComplete: Bool?
         while refusal == nil, let message = await nextMessage() {
             guard case .string(let text) = message else { continue }
             VoiceLog.write(tag, "upstream \(text)")
@@ -134,6 +139,7 @@ final class ClaudeVoiceBridge {
                 continue
             }
             refusal = Self.refusal(in: obj)
+            if obj["type"] as? String == "TranscriptStreamEnd" { saysComplete = obj["complete"] as? Bool }
             if let event = accumulator.handle(obj) {
                 onEvent?(event)
                 onInterim?(accumulator.interim)
@@ -141,11 +147,11 @@ final class ClaudeVoiceBridge {
         }
         guard !Task.isCancelled else { return }
 
-        let error = refusal ?? endError(heardSpeech: !accumulator.final.isEmpty)
+        let error = refusal ?? endError(heardSpeech: !accumulator.final.isEmpty, saysComplete: saysComplete)
         VoiceLog.write(tag, "upstream ended: \(error?.localizedDescription ?? "complete")")
         sendTask?.cancel()
         ws.cancel()
-        onEnd?(error.map { .failure($0) } ?? .success(accumulator.final))
+        onEnd?(accumulator.final, error)
     }
 
     private func nextMessage() async -> URLSessionWebSocketTask.Message? {
@@ -160,17 +166,18 @@ final class ClaudeVoiceBridge {
     }
 
     static func refusal(in message: [String: Any]) -> VoiceUpstreamError? {
-        guard message["type"] as? String == "TranscriptError" else { return nil }
-        let reason = message["description"] as? String ?? message["error_code"] as? String
+        guard ["TranscriptError", "error"].contains(message["type"] as? String) else { return nil }
+        let reason = ["description", "message", "error_code"].lazy.compactMap { message[$0] as? String }.first
         return .refused(reason ?? "no reason given")
     }
 
-    private func endError(heardSpeech: Bool) -> VoiceUpstreamError? {
+    private func endError(heardSpeech: Bool, saysComplete: Bool?) -> VoiceUpstreamError? {
         let progress = progress.withLock { $0 }
         if progress.stalled { return .stalled }
         return VoiceUpstreamEnd(closeStreamSent: progress.closeStreamSent,
                                 closeCode: ws.closeCode,
                                 httpStatus: (ws.response as? HTTPURLResponse)?.statusCode,
-                                heardSpeech: heardSpeech).error
+                                heardSpeech: heardSpeech,
+                                saysComplete: saysComplete).error
     }
 }

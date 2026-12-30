@@ -89,9 +89,11 @@ enum VoiceSelfTest {
     private static func upstreamEnd(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — how a Claude session ended")
         func error(_ code: URLSessionWebSocketTask.CloseCode, closeStreamSent: Bool = true,
-                   status: Int? = 101, heardSpeech: Bool = false) -> VoiceUpstreamError? {
+                   status: Int? = 101, heardSpeech: Bool = false,
+                   saysComplete: Bool? = nil) -> VoiceUpstreamError? {
             VoiceUpstreamEnd(closeStreamSent: closeStreamSent, closeCode: code,
-                             httpStatus: status, heardSpeech: heardSpeech).error
+                             httpStatus: status, heardSpeech: heardSpeech,
+                             saysComplete: saysComplete).error
         }
         check("1000 after CloseStream is complete", error(.normalClosure) == nil)
         check("1001 after CloseStream with no speech heard is complete", error(.goingAway) == nil)
@@ -101,6 +103,10 @@ enum VoiceSelfTest {
               error(.normalClosure, closeStreamSent: false) == .disconnected)
         check("a drop without a close frame is a lost connection", error(.invalid) == .disconnected)
         check("1011 is a lost connection", error(.internalServerError) == .disconnected)
+        check("Claude saying it is complete outranks a 1001 after speech",
+              error(.goingAway, heardSpeech: true, saysComplete: true) == nil)
+        check("Claude saying it is incomplete outranks a 1000",
+              error(.normalClosure, saysComplete: false) == .disconnected)
         check("a refused upgrade reports its status",
               error(.invalid, closeStreamSent: false, status: 401) == .rejected(status: 401))
 
@@ -111,6 +117,9 @@ enum VoiceSelfTest {
         check("TranscriptError without a description falls back to its code",
               ClaudeVoiceBridge.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit"])
                   == .refused("rate_limit"))
+        check("a plain error message is a refusal",
+              ClaudeVoiceBridge.refusal(in: ["type": "error", "message": "Try later."])
+                  == .refused("Try later."))
         check("transcript text is not a refusal",
               ClaudeVoiceBridge.refusal(in: ["type": "TranscriptText", "data": "hi"]) == nil)
     }

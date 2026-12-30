@@ -330,7 +330,8 @@ enum APIDocs {
                 far is incomplete.
 
                 The legacy protocol reports the last two as \
-                `{"type":"error","message":"…"}` instead of a `final`.
+                `{"type":"error","message":"…"}`, after a `final` with the text so \
+                far if there is any.
                 """),
             ]
         )

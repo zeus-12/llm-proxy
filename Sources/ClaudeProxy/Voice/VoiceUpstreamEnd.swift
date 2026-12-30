@@ -20,17 +20,20 @@ enum VoiceUpstreamError: LocalizedError, Equatable {
     }
 }
 
-/// How a session with Claude ended, from what the closed socket reports.
+/// How a session with Claude ended, from Claude's last message and the closed socket.
 struct VoiceUpstreamEnd {
     var closeStreamSent: Bool
     var closeCode: URLSessionWebSocketTask.CloseCode
     var httpStatus: Int?
     var heardSpeech: Bool
+    /// What Claude's `TranscriptStreamEnd` says. It doesn't always send one.
+    var saysComplete: Bool?
 
     /// nil when the transcript is complete.
     var error: VoiceUpstreamError? {
         if let httpStatus, httpStatus != 101 { return .rejected(status: httpStatus) }
         guard closeStreamSent else { return .disconnected }
+        if let saysComplete { return saysComplete ? nil : .disconnected }
         switch closeCode {
         case .normalClosure:
             return nil
