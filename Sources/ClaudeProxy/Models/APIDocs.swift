@@ -307,8 +307,10 @@ enum APIDocs {
 
                     async for message in ws:
                         event = json.loads(message)
-                        if event["type"] == "final":
-                            print(event)
+                        if event["type"] == "error":
+                            raise RuntimeError(event["message"])
+                        if event["type"] == "final" and event["complete"]:
+                            print(event["text"])
                             break
                 ```
                 """),
@@ -331,7 +333,7 @@ enum APIDocs {
 
                 The legacy protocol reports the last two as \
                 `{"type":"error","message":"…"}`, after a `final` with the text so \
-                far if there is any.
+                far and `"complete":false` if there is any.
                 """),
             ]
         )

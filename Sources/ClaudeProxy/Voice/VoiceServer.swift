@@ -276,7 +276,7 @@ private final class LegacyVoiceSession {
     /// first of the two keep what was heard.
     private func end(_ transcript: String, _ error: VoiceUpstreamError?) {
         if error == nil || !transcript.isEmpty {
-            socket.sendText(Self.json(["type": "final", "text": transcript]))
+            socket.sendText(Self.json(["type": "final", "text": transcript, "complete": error == nil]))
         }
         guard let error else {
             socket.close()

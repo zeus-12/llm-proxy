@@ -15,6 +15,8 @@ final class ClaudeVoiceBridge {
     /// One second of audio. A send counts as life only once it is done, so a long clip goes in pieces.
     private static let largestSend = 32_000
 
+    private static let session = URLSession(configuration: .default)
+
     private let ws: URLSessionWebSocketTask
     private let audio: AsyncStream<Data>
     private let audioIn: AsyncStream<Data>.Continuation
@@ -68,7 +70,7 @@ final class ClaudeVoiceBridge {
         req.setValue("claude-cli/2.1.187 (external, cli)", forHTTPHeaderField: "User-Agent")
         req.setValue("claude_code_cli", forHTTPHeaderField: "anthropic-client-platform")
         req.setValue("cli", forHTTPHeaderField: "x-app")
-        ws = URLSession(configuration: .default).webSocketTask(with: req)
+        ws = Self.session.webSocketTask(with: req)
 
         (audio, audioIn) = AsyncStream.makeStream(of: Data.self)
     }
@@ -131,7 +133,7 @@ final class ClaudeVoiceBridge {
         var accumulator = TranscriptAccumulator()
         var refusal: VoiceUpstreamError?
         var saysComplete: Bool?
-        while refusal == nil, let message = await nextMessage() {
+        while refusal == nil, saysComplete == nil, let message = await nextMessage() {
             guard case .string(let text) = message else { continue }
             VoiceLog.write(tag, "upstream \(text)")
             guard let data = text.data(using: .utf8),
@@ -173,7 +175,7 @@ final class ClaudeVoiceBridge {
 
     private func endError(heardSpeech: Bool, saysComplete: Bool?) -> VoiceUpstreamError? {
         let progress = progress.withLock { $0 }
-        if progress.stalled { return .stalled }
+        if progress.stalled, saysComplete == nil { return .stalled }
         return VoiceUpstreamEnd(closeStreamSent: progress.closeStreamSent,
                                 closeCode: ws.closeCode,
                                 httpStatus: (ws.response as? HTTPURLResponse)?.statusCode,
