@@ -12,8 +12,8 @@ import os
 final class ClaudeVoiceBridge {
     /// The longest Claude may go without a sign of life once the audio has ended.
     private static let stallLimit: Duration = .seconds(10)
-    /// One second of audio. A send counts as life only once it is done, so a long clip goes in pieces.
-    private static let largestSend = 32_000
+    /// 16 kHz mono Int16.
+    private static let bytesPerSecond = 32_000
 
     private static let session = URLSession(configuration: .default)
 
@@ -27,6 +27,8 @@ final class ClaudeVoiceBridge {
         var closeStreamSent = false
         var stalled = false
         var lastActivity = ContinuousClock.now
+        /// When Claude, which hears at about real time, will have heard all that was sent.
+        var heardAllBy = ContinuousClock.now
     }
     private let progress = OSAllocatedUnfairLock(initialState: Progress())
 
@@ -82,7 +84,10 @@ final class ClaudeVoiceBridge {
             try? await ws.send(.string(#"{"type":"KeepAlive"}"#))
             for await chunk in audio {
                 guard (try? await ws.send(.data(chunk))) != nil else { return }
-                progress.withLock { $0.lastActivity = .now }
+                progress.withLock {
+                    $0.lastActivity = .now
+                    $0.heardAllBy = max($0.heardAllBy, .now) + .seconds(Double(chunk.count) / Double(Self.bytesPerSecond))
+                }
             }
             guard !Task.isCancelled else { return }
             progress.withLock { $0.closeStreamSent = true }
@@ -93,8 +98,9 @@ final class ClaudeVoiceBridge {
 
     /// Feed a chunk of 16 kHz mono linear16 PCM.
     func sendAudio(_ pcm: Data) {
-        for start in stride(from: pcm.startIndex, to: pcm.endIndex, by: Self.largestSend) {
-            audioIn.yield(pcm[start..<min(start + Self.largestSend, pcm.endIndex)])
+        // A send counts as a sign of life only once it is done, so a long clip goes a second at a time.
+        for start in stride(from: pcm.startIndex, to: pcm.endIndex, by: Self.bytesPerSecond) {
+            audioIn.yield(pcm[start..<min(start + Self.bytesPerSecond, pcm.endIndex)])
         }
     }
 
@@ -118,7 +124,7 @@ final class ClaudeVoiceBridge {
 
     private func disconnectWhenStalled() async {
         while ws.state == .running {
-            let deadline = progress.withLock { $0.lastActivity } + Self.stallLimit
+            let deadline = progress.withLock { max($0.lastActivity, $0.heardAllBy) } + Self.stallLimit
             guard deadline <= .now else {
                 try? await Task.sleep(until: deadline, clock: .continuous)
                 continue
