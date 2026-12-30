@@ -470,7 +470,7 @@ private final class DeepgramVoiceSession {
     private func bridgeEnded(_ error: VoiceUpstreamError?) {
         guard !ended else { return }
         bridge = nil
-        settleSegment()
+        settleSegment(fromFinalize: error == nil)
         if let error {
             fail(error)
             return
@@ -503,9 +503,9 @@ private final class DeepgramVoiceSession {
         }
     }
 
-    private func settleSegment() {
+    private func settleSegment(fromFinalize: Bool) {
         if !currentSegment.isEmpty { handle(.segmentEnded(currentSegment)) }
-        emitHeldSegment(fromFinalize: true)
+        emitHeldSegment(fromFinalize: fromFinalize)
     }
 
     private func emitHeldSegment(fromFinalize: Bool) {
