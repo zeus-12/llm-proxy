@@ -34,8 +34,6 @@ enum APIDocs {
         let examples: [Example]
     }
 
-    // MARK: - Chat
-
     private static let claudeOptionEntries = [
         Entry(title: "Reasoning effort",
               detail: "Optional `reasoning_effort`. `low`, `medium` and `high` set Claude Code's effort. `none` and `minimal` also drop the thinking parameter, which turns thinking off on models before the 5.5 family; the 5.5 models cannot turn thinking off, so they think briefly at low effort. Leave it out for Claude Code's default (medium).",
@@ -199,8 +197,6 @@ enum APIDocs {
         )
     }
 
-    // MARK: - Voice
-
     static func voice(endpointURL: String, keyRequired: Bool) -> Section {
         // Third-party clients are configured with an http(s) base URL and append
         // `/listen` themselves, so show them that form rather than the ws:// one.
@@ -233,7 +229,7 @@ enum APIDocs {
                       detail: "Send signed 16-bit PCM in binary frames. Multi-channel audio is mixed to mono.",
                       code: "binary Int16 PCM"),
                 Entry(title: "Controls",
-                      detail: "Finalize the current segment or close the stream.",
+                      detail: "`Finalize` settles the text so far and keeps the stream open. The next audio opens a new session with Claude, and if Claude refuses it the stream ends with an `Error`. `CloseStream` settles it and ends the stream.",
                       code: "{ \"type\": \"CloseStream\" | \"Finalize\" | \"KeepAlive\" }"),
                 Entry(title: "Events",
                       detail: "Receive interim and final transcripts, then metadata.",
@@ -311,8 +307,10 @@ enum APIDocs {
 
                     async for message in ws:
                         event = json.loads(message)
-                        if event["type"] == "final":
-                            print(event)
+                        if event["type"] == "error":
+                            raise RuntimeError(event["message"])
+                        if event["type"] == "final" and event["complete"]:
+                            print(event["text"])
                             break
                 ```
                 """),
@@ -329,12 +327,17 @@ enum APIDocs {
                 protocol, or `/` for the legacy one.
                 - The Claude OAuth token could not be read or has expired. Run \
                 Claude Code once to refresh it.
+                - Claude refused the stream, for example because too many are open \
+                at once, or the connection to Claude was lost. The transcript so \
+                far is incomplete.
+
+                The legacy protocol reports the last two as \
+                `{"type":"error","message":"…"}`, after a `final` with the text so \
+                far and `"complete":false` if there is any.
                 """),
             ]
         )
     }
-
-    // MARK: - Markdown
 
     /// Serialize one section as standalone Markdown.
     static func markdown(for section: Section) -> String {

@@ -1,114 +1,112 @@
 import Foundation
+import os
 
-/// One live transcription session against Claude's speech-to-text WebSocket
-/// (Deepgram nova-3 behind the Claude Code subscription OAuth token). Audio is
-/// forwarded in capture order through an `AsyncStream`, with `KeepAlive` sent
-/// before any audio so Claude never sees frames out of order.
-///
-/// This is the single owner of the reverse-engineered Claude voice protocol and
-/// the Keychain token — the TypeWhisper plugin no longer talks to Claude
-/// directly; it streams to the proxy's local WebSocket, which drives this bridge.
+/// One transcription with Claude, sent again on a new stream when Claude closes one without reading its audio.
 final class ClaudeVoiceBridge {
-    private let ws: URLSessionWebSocketTask
-    private let audio: AsyncStream<Data>
-    private let audioIn: AsyncStream<Data>.Continuation
-    private var sendTask: Task<Void, Never>?
-    private var receiveTask: Task<Void, Never>?
+    /// How long each further stream stays open. Claude reads nothing from one that ends too soon after opening,
+    /// and never says when it is ready; most were within 2 seconds and nearly all within 3.
+    private static let retryLives: [Duration] = [.seconds(3), .seconds(4)]
+    /// A minute of 16 kHz mono Int16. A longer recording that Claude didn't read is reported, not sent again.
+    private static let resendLimit = 60 * 32_000
 
-    // Touched only by `receiveLoop` (a single task); `finish()` reads the final
-    // transcript after awaiting that task, so no locking is needed.
-    private var accumulator = TranscriptAccumulator()
-
-    /// Called with the progressive cumulative transcript as it grows
-    /// (background thread). Used by the legacy protocol, which has no notion of
-    /// segments.
+    /// The transcript so far, as it grows (background thread).
     var onInterim: ((String) -> Void)?
-
-    /// Called with each per-segment event (background thread). Used by the
-    /// Deepgram protocol, which must distinguish interim from final results.
-    /// Fires alongside `onInterim`, not instead of it.
+    /// Each segment's text as it grows and settles (background thread), alongside `onInterim`.
     var onEvent: ((TranscriptEvent) -> Void)?
+    /// Called once with everything heard, and why it is incomplete if it is
+    /// (background thread). An error can come before `finish()`.
+    var onEnd: ((_ transcript: String, _ error: VoiceUpstreamError?) -> Void)?
 
-    /// Reads the Keychain token and prepares the Claude WebSocket. Throws if the
-    /// token can't be read (surfaced to the plugin as a protocol error).
-    /// Identifies this bridge in the voice trace, so upstream messages can be
-    /// matched to the client connection that caused them.
+    private struct State {
+        var stream: ClaudeVoiceStream
+        /// Everything sent. nil once Claude shows that it is reading, or past `resendLimit`.
+        var unread: Data? = Data()
+        var retries = 0
+        var isFinished = false
+        var isCancelled = false
+    }
+    private let state: OSAllocatedUnfairLock<State>
     private let tag: String
 
+    /// Throws if the Keychain token can't be read.
     init(tag: String = "----") throws {
         self.tag = tag
-        let token = try ClaudeCredentials.accessToken()
-
-        var comps = URLComponents(string: "wss://api.anthropic.com/api/ws/speech_to_text/voice_stream")!
-        comps.queryItems = [
-            .init(name: "encoding", value: "linear16"),
-            .init(name: "sample_rate", value: "16000"),
-            .init(name: "channels", value: "1"),
-            .init(name: "endpointing_ms", value: "300"),
-            .init(name: "utterance_end_ms", value: "1000"),
-            .init(name: "language", value: "en"),
-            .init(name: "use_conversation_engine", value: "true"),
-            .init(name: "stt_provider", value: "deepgram-nova3"),
-        ]
-        var req = URLRequest(url: comps.url!)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("claude-cli/2.1.187 (external, cli)", forHTTPHeaderField: "User-Agent")
-        req.setValue("claude_code_cli", forHTTPHeaderField: "anthropic-client-platform")
-        req.setValue("cli", forHTTPHeaderField: "x-app")
-        ws = URLSession(configuration: .default).webSocketTask(with: req)
-
-        (audio, audioIn) = AsyncStream.makeStream(of: Data.self)
+        state = OSAllocatedUnfairLock(uncheckedState: State(stream: try ClaudeVoiceStream(tag: tag)))
     }
 
-    /// Open the socket and start pumping. Must be called once before `sendAudio`.
-    func start() async {
-        ws.resume()
-        try? await ws.send(.string(#"{"type":"KeepAlive"}"#))
-        sendTask = Task { [ws, audio] in
-            for await chunk in audio { try? await ws.send(.data(chunk)) }
-        }
-        receiveTask = Task { [weak self] in await self?.receiveLoop() }
+    /// Must be called once, after the callbacks are set.
+    func start() {
+        run(state.withLockUnchecked { $0.stream })
     }
 
     /// Feed a chunk of 16 kHz mono linear16 PCM.
     func sendAudio(_ pcm: Data) {
-        audioIn.yield(pcm)
+        state.withLockUnchecked { state -> ClaudeVoiceStream? in
+            guard !state.isFinished else { return nil }
+            state.unread?.append(pcm)
+            if let unread = state.unread, unread.count > Self.resendLimit { state.unread = nil }
+            return state.stream
+        }?.sendAudio(pcm)
     }
 
-    /// Stop sending audio, flush to Claude, and return the final transcript.
-    func finish() async -> String {
-        audioIn.finish()
-        await sendTask?.value                 // all audio actually sent
-        try? await ws.send(.string(#"{"type":"CloseStream"}"#))
-        await receiveTask?.value              // server finished + closed
-        return accumulator.final
+    func keepAlive() {
+        state.withLockUnchecked { $0.stream }.keepAlive()
+    }
+
+    /// Ends the audio. What is still queued is sent, then `onEnd` reports the result.
+    func finish() {
+        state.withLockUnchecked { state -> ClaudeVoiceStream? in
+            guard !state.isFinished else { return nil }
+            state.isFinished = true
+            return state.stream
+        }?.finish()
     }
 
     func cancel() {
-        audioIn.finish()
-        receiveTask?.cancel()
-        ws.cancel(with: .goingAway, reason: nil)
+        state.withLockUnchecked {
+            $0.isCancelled = true
+            return $0.stream
+        }.cancel()
     }
 
-    private func receiveLoop() async {
-        while true {
-            let message: URLSessionWebSocketTask.Message
-            do { message = try await ws.receive() } catch {
-                VoiceLog.write(tag, "upstream closed: \(error.localizedDescription)")
-                break
-            }
-            if case .string(let text) = message {
-                VoiceLog.write(tag, "upstream \(text)")
-            }
-            guard case .string(let text) = message,
-                  let data = text.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-            if let event = accumulator.handle(obj) {
-                onEvent?(event)
-                onInterim?(accumulator.interim)
-            }
+    private func run(_ stream: ClaudeVoiceStream) {
+        stream.onEvent = { [weak self] event in
+            self?.state.withLockUnchecked { $0.unread = nil }
+            self?.onEvent?(event)
+        }
+        stream.onInterim = { [weak self] in self?.onInterim?($0) }
+        stream.onEnd = { [weak self] in self?.ended($0, $1) }
+        stream.start()
+    }
+
+    private func ended(_ transcript: String, _ error: VoiceUpstreamError?) {
+        guard error == .unprocessed, let (audio, minimumLife) = resend() else {
+            onEnd?(transcript, error)
+            return
+        }
+        VoiceLog.write(tag, "sending the audio again on a new stream")
+        let stream: ClaudeVoiceStream
+        do {
+            stream = try ClaudeVoiceStream(tag: tag, minimumLife: minimumLife)
+        } catch {
+            onEnd?(transcript, .noCredentials(error.localizedDescription))
+            return
+        }
+        let isCancelled = state.withLockUnchecked {
+            $0.stream = stream
+            return $0.isCancelled
+        }
+        guard !isCancelled else { return }
+        run(stream)
+        stream.sendAudio(audio)
+        stream.finish()
+    }
+
+    private func resend() -> (audio: Data, minimumLife: Duration)? {
+        state.withLockUnchecked {
+            guard let unread = $0.unread, $0.retries < Self.retryLives.count else { return nil }
+            defer { $0.retries += 1 }
+            return (unread, Self.retryLives[$0.retries])
         }
     }
 }

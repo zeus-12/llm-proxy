@@ -31,6 +31,7 @@ enum VoiceLiveClient {
         let task = session.webSocketTask(with: url)
         let done = DispatchSemaphore(value: 0)
         var finals: [String] = []
+        var completed = false
 
         func receive() {
             task.receive { result in
@@ -43,8 +44,11 @@ enum VoiceLiveClient {
                         finals.append(final)
                     } else if case .string(let text) = message, Self.isTerminal(text) {
                         print("  (metadata — stream closed)")
+                        completed = true
                         done.signal()
                         return
+                    } else if case .string(let text) = message, let error = Self.errorMessage(text) {
+                        print("  ERROR  \(error)")
                     }
                     receive()
                 }
@@ -73,7 +77,8 @@ enum VoiceLiveClient {
 
         let transcript = finals.joined(separator: " ")
         print(transcript.isEmpty ? "no transcript returned" : "\ntranscript: \(transcript)")
-        return !transcript.isEmpty
+        if !completed { print("the stream ended before the transcript was complete") }
+        return completed && !transcript.isEmpty
     }
 
     private static func format(from url: URL) -> (rate: Double, channels: Int) {
@@ -98,6 +103,11 @@ enum VoiceLiveClient {
               let transcript = alternatives.first?["transcript"] as? String,
               !transcript.isEmpty else { return nil }
         return transcript
+    }
+
+    private static func errorMessage(_ text: String) -> String? {
+        guard let object = object(text), object["type"] as? String == "Error" else { return nil }
+        return object["error_message"] as? String ?? text
     }
 
     private static func isTerminal(_ text: String) -> Bool {
