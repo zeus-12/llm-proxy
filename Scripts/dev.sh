@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP="dist/LLM Proxy.app"
-BUNDLE_ID="com.zeus12.llm-proxy"
+BUNDLE_ID="com.zeus12.llmproxy"
 LOG="$HOME/Library/Logs/LLMProxy/dictation.log"
 
 SIGN_ID="${CODESIGN_IDENTITY:-Claude Proxy Dev}"

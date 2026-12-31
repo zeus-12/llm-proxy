@@ -16,7 +16,7 @@ set -euo pipefail
 VERSION="${1:-0.0.0}"
 APP_NAME="LLM Proxy"
 EXEC_NAME="LLMProxy"
-BUNDLE_ID="com.zeus12.llm-proxy"
+BUNDLE_ID="com.zeus12.llmproxy"
 ICON_SRC="Assets/AppIcon-1024.png"
 
 DIST="dist"

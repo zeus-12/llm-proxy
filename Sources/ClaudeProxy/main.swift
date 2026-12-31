@@ -125,6 +125,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--codex-server") {
 // Top-level code runs on the main thread, so we assert main-actor isolation to
 // construct the (main-actor) delegate and controller.
 MainActor.assumeIsolated {
+    BundleIDMigration.run()
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
