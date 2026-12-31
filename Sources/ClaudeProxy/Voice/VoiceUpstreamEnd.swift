@@ -37,7 +37,8 @@ struct VoiceUpstreamEnd {
         switch closeCode {
         case .normalClosure:
             return nil
-        // Claude closes with 1001 instead of 1000 when it heard no speech.
+        // Claude closes this way on short or silent audio, often with no `TranscriptStreamEnd`.
+        // Its server going away before any text looks the same, so that can pass for silence.
         case .goingAway where !heardSpeech:
             return nil
         default:

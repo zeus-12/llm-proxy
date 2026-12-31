@@ -229,7 +229,7 @@ enum APIDocs {
                       detail: "Send signed 16-bit PCM in binary frames. Multi-channel audio is mixed to mono.",
                       code: "binary Int16 PCM"),
                 Entry(title: "Controls",
-                      detail: "`Finalize` settles the text so far and keeps the stream open. `CloseStream` settles it and ends the stream.",
+                      detail: "`Finalize` settles the text so far and keeps the stream open. The next audio opens a new session with Claude, and if Claude refuses it the stream ends with an `Error`. `CloseStream` settles it and ends the stream.",
                       code: "{ \"type\": \"CloseStream\" | \"Finalize\" | \"KeepAlive\" }"),
                 Entry(title: "Events",
                       detail: "Receive interim and final transcripts, then metadata.",
