@@ -75,8 +75,6 @@ final class VoiceServer {
     }
 }
 
-// MARK: - Upgrade
-
 /// Reads the HTTP upgrade request off a fresh connection, completes the
 /// handshake, and hands the socket to the session matching the request path.
 private final class VoiceUpgrade {
@@ -125,14 +123,14 @@ private final class VoiceUpgrade {
         // opening a single socket unless the log distinguishes them.
         let tag = String(UUID().uuidString.prefix(4))
 
+        let (rawPath, query) = DeepgramListenParams.split(path: request.path)
         guard WebSocketHandshake.isUpgrade(request),
               let key = request.headers["sec-websocket-key"] else {
-            VoiceLog.write(tag, "rejected non-upgrade \(request.method) \(request.path)")
+            VoiceLog.write(tag, "rejected non-upgrade \(request.method) \(rawPath)")
             writeHTTPError("This endpoint expects a WebSocket upgrade request.")
             return
         }
 
-        let (rawPath, query) = DeepgramListenParams.split(path: request.path)
         VoiceLog.write(tag, "connect \(request.method) \(rawPath)")
 
         // CORS never applies to WebSockets: no preflight is sent, and a page can
@@ -154,7 +152,7 @@ private final class VoiceUpgrade {
                            + "`token, <api-key>` WebSocket subprotocol.", status: 401)
             return
         }
-        VoiceLog.write(tag, "  query: \(query.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+        VoiceLog.write(tag, "  query: \(Self.loggable(query).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
 
         conn.send(content: WebSocketHandshake.response(for: key),
                   completion: .contentProcessed { _ in })
@@ -176,6 +174,10 @@ private final class VoiceUpgrade {
             socket.close(code: 1008, reason: "Unknown path")
         }
         selfRetain = nil
+    }
+
+    private static func loggable(_ query: [String: String]) -> [String: String] {
+        query.filter { !APIKey.queryNames.contains($0.key) }
     }
 
     /// Trailing slashes are insignificant, and clients build this path by
@@ -215,8 +217,6 @@ private final class VoiceUpgrade {
     }
 }
 
-// MARK: - Legacy protocol (TypeWhisper)
-
 /// The original minimal protocol: binary 16 kHz mono PCM in, `{"type":"end"}` to
 /// finish, `transcript` / `final` / `error` out. Unchanged in behaviour — only
 /// the transport underneath it moved from `NWProtocolWebSocket` to our own.
@@ -251,12 +251,16 @@ private final class LegacyVoiceSession {
                 self.socket.sendText(Self.json(["type": "transcript", "text": text]))
             }
         }
+        bridge.onEnd = { [weak self] transcript, error in
+            guard let self else { return }
+            self.queue.async { self.end(transcript, error) }
+        }
         socket.onBinary = { [weak self] pcm in
             self?.bridge?.sendAudio(pcm)
         }
         socket.onText = { [weak self] text in
             guard let self, text.contains("\"end\"") else { return }
-            self.finish()
+            self.bridge?.finish()
         }
         socket.onClose = { [weak self] in
             self?.bridge?.cancel()
@@ -264,20 +268,22 @@ private final class LegacyVoiceSession {
             self?.selfRetain = nil
         }
 
-        Task { await bridge.start() }
+        bridge.start()
         socket.start()
     }
 
-    private func finish() {
-        guard let bridge else { socket.close(); return }
-        Task { [weak self] in
-            let final = await bridge.finish()
-            guard let self else { return }
-            self.queue.async {
-                self.socket.sendText(Self.json(["type": "final", "text": final]))
-                self.socket.close()
-            }
+    /// An incomplete transcript goes out before its error: clients that stop at the
+    /// first of the two keep what was heard.
+    private func end(_ transcript: String, _ error: VoiceUpstreamError?) {
+        if error == nil || !transcript.isEmpty {
+            socket.sendText(Self.json(["type": "final", "text": transcript, "complete": error == nil]))
         }
+        guard let error else {
+            socket.close()
+            return
+        }
+        socket.sendText(Self.json(["type": "error", "message": error.localizedDescription]))
+        socket.close(code: 1011, reason: "Transcription failed")
     }
 
     private static func json(_ object: [String: Any]) -> String {
@@ -286,8 +292,6 @@ private final class LegacyVoiceSession {
         return text
     }
 }
-
-// MARK: - Deepgram protocol
 
 /// Deepgram's streaming protocol, backed by Claude.
 ///
@@ -309,11 +313,22 @@ private final class DeepgramVoiceSession {
     private var chunksIn = 0
     private var bytesIn = 0
 
-    /// Text of the segment currently in progress, so a forced finalize or a
-    /// close can report what we have instead of dropping it.
     private var currentSegment = ""
-    private var finished = false
     private var selfRetain: DeepgramVoiceSession?
+
+    private enum Input {
+        case audio(Data)
+        case finalize
+        case closeStream
+    }
+
+    /// The `Finalize` or `CloseStream` whose transcript Claude is still finishing.
+    private var finishing: Input?
+    /// What the client sent since, in order.
+    private var waiting: [Input] = []
+    /// Held until the session ends, because only the last segment is marked `from_finalize`.
+    private var finalizedSegment: String?
+    private var ended = false
 
     private let requestID = UUID().uuidString
     private let modelUUID = UUID().uuidString
@@ -332,7 +347,6 @@ private final class DeepgramVoiceSession {
     func start() {
         selfRetain = self
 
-        let bridge: ClaudeVoiceBridge
         do {
             let params = try DeepgramListenParams.parse(query: query)
             VoiceLog.write(tag, "params: \(params.sampleRate) Hz, \(params.channels) ch, "
@@ -342,7 +356,7 @@ private final class DeepgramVoiceSession {
                 throw DeepgramListenParams.ParseError.invalidSampleRate("\(params.sampleRate)")
             }
             self.converter = converter
-            bridge = try ClaudeVoiceBridge(tag: tag)
+            try openBridge()
         } catch {
             VoiceLog.write(tag, "start failed: \(error.localizedDescription)")
             socket.sendText(DeepgramProtocol.error(error.localizedDescription))
@@ -350,40 +364,46 @@ private final class DeepgramVoiceSession {
             selfRetain = nil
             return
         }
-        self.bridge = bridge
 
-        bridge.onEvent = { [weak self] event in
-            guard let self else { return }
-            self.queue.async { self.handle(event) }
-        }
         socket.onBinary = { [weak self] pcm in
-            self?.forward(pcm)
+            self?.receiveAudio(pcm)
         }
         socket.onText = { [weak self] text in
             self?.handleControl(text)
         }
         socket.onClose = { [weak self] in
+            self?.ended = true
             self?.bridge?.cancel()
             self?.bridge = nil
             self?.selfRetain = nil
         }
 
-        Task { await bridge.start() }
         socket.start()
     }
 
-    // MARK: Audio in
+    private func openBridge() throws {
+        let bridge = try ClaudeVoiceBridge(tag: tag)
+        bridge.onEvent = { [weak self] event in
+            guard let self else { return }
+            self.queue.async { self.handle(event) }
+        }
+        bridge.onEnd = { [weak self] _, error in
+            guard let self else { return }
+            self.queue.async { self.bridgeEnded(error) }
+        }
+        self.bridge = bridge
+        bridge.start()
+    }
 
-    private func forward(_ pcm: Data) {
-        guard let converter, let bridge else { return }
+    private func receiveAudio(_ pcm: Data) {
+        guard let converter else { return }
         guard let converted = converter.convert(pcm) else {
             socket.sendText(DeepgramProtocol.error("Failed to convert audio to 16 kHz mono."))
             socket.close(code: 1011, reason: "Audio conversion failed")
             return
         }
         guard !converted.isEmpty else { return }
-        clock.advance(bytes: converted.count)
-        bridge.sendAudio(converted)
+        accept(.audio(converted))
 
         chunksIn += 1
         bytesIn += pcm.count
@@ -392,8 +412,6 @@ private final class DeepgramVoiceSession {
                               + String(format: "%.1fs", clock.position) + " forwarded")
         }
     }
-
-    // MARK: Control messages
 
     private func handleControl(_ text: String) {
         guard let data = text.data(using: .utf8),
@@ -404,41 +422,99 @@ private final class DeepgramVoiceSession {
 
         switch type {
         case "KeepAlive":
-            break   // the socket is already alive; nothing upstream needs poking
+            bridge?.keepAlive()
         case "Finalize":
-            queue.async { self.flushSegment(fromFinalize: true) }
+            accept(.finalize)
         case "CloseStream":
-            queue.async { self.finish() }
+            accept(.closeStream)
         default:
             break
         }
     }
 
-    // MARK: Transcripts out
+    private func accept(_ input: Input) {
+        guard !ended else { return }
+        guard finishing == nil else {
+            waiting.append(input)
+            return
+        }
+        switch input {
+        case .audio(let pcm):
+            forward(pcm)
+        case .finalize:
+            finishBridge(for: input)
+        case .closeStream:
+            if bridge == nil { complete() } else { finishBridge(for: input) }
+        }
+    }
+
+    private func forward(_ pcm: Data) {
+        do {
+            if bridge == nil { try openBridge() }
+        } catch {
+            fail(error)
+            return
+        }
+        clock.advance(bytes: pcm.count)
+        bridge?.sendAudio(pcm)
+    }
+
+    /// Claude ignores a mid-stream `Finalize`; it settles its text only when a
+    /// session ends. So both messages end it, and later audio opens a new one.
+    private func finishBridge(for input: Input) {
+        guard let bridge else { return }
+        finishing = input
+        bridge.finish()
+    }
+
+    private func bridgeEnded(_ error: VoiceUpstreamError?) {
+        guard !ended else { return }
+        bridge = nil
+        settleSegment(fromFinalize: error == nil)
+        if let error {
+            fail(error)
+            return
+        }
+        if case .closeStream = finishing {
+            complete()
+            return
+        }
+        finishing = nil
+        let inputs = waiting
+        waiting = []
+        inputs.forEach(accept)
+    }
 
     private func handle(_ event: TranscriptEvent) {
         switch event {
         case .segmentUpdated(let text):
+            if !text.isEmpty { emitHeldSegment(fromFinalize: false) }
             currentSegment = text
             emitResults(text: text, start: clock.segmentStart, end: clock.position,
                         isFinal: false, fromFinalize: false)
         case .segmentEnded(let text):
             currentSegment = ""
-            let span = clock.closeSegment()
-            emitResults(text: text, start: span.start, end: span.end,
-                        isFinal: true, fromFinalize: false)
-            socket.sendText(DeepgramProtocol.utteranceEnd(lastWordEnd: span.end,
-                                                          channels: outputChannels))
+            guard case .finalize = finishing else {
+                emitFinal(text, fromFinalize: false)
+                return
+            }
+            emitHeldSegment(fromFinalize: false)
+            finalizedSegment = text
         }
     }
 
-    /// Reports the in-progress segment as final. Claude has no mid-stream flush,
-    /// so this states what we have rather than forcing the upstream to settle —
-    /// a client that asked to finalize gets an answer instead of stalling.
-    private func flushSegment(fromFinalize: Bool) {
-        guard !currentSegment.isEmpty else { return }
-        let text = currentSegment
-        currentSegment = ""
+    private func settleSegment(fromFinalize: Bool) {
+        if !currentSegment.isEmpty { handle(.segmentEnded(currentSegment)) }
+        emitHeldSegment(fromFinalize: fromFinalize)
+    }
+
+    private func emitHeldSegment(fromFinalize: Bool) {
+        guard let segment = finalizedSegment else { return }
+        finalizedSegment = nil
+        emitFinal(segment, fromFinalize: fromFinalize)
+    }
+
+    private func emitFinal(_ text: String, fromFinalize: Bool) {
         let span = clock.closeSegment()
         emitResults(text: text, start: span.start, end: span.end,
                     isFinal: true, fromFinalize: fromFinalize)
@@ -464,21 +540,20 @@ private final class DeepgramVoiceSession {
             modelUUID: modelUUID))
     }
 
-    private func finish() {
-        guard !finished, let bridge else { return }
-        finished = true
-        Task { [weak self] in
-            _ = await bridge.finish()
-            guard let self else { return }
-            self.queue.async {
-                self.flushSegment(fromFinalize: false)
-                self.socket.sendText(DeepgramProtocol.terminal(
-                    requestID: self.requestID,
-                    duration: self.clock.position,
-                    channels: self.outputChannels,
-                    created: ISO8601DateFormatter().string(from: Date())))
-                self.socket.close()
-            }
-        }
+    private func complete() {
+        ended = true
+        socket.sendText(DeepgramProtocol.terminal(
+            requestID: requestID,
+            duration: clock.position,
+            channels: outputChannels,
+            created: ISO8601DateFormatter().string(from: Date())))
+        socket.close()
+    }
+
+    private func fail(_ error: Error) {
+        ended = true
+        VoiceLog.write(tag, "failed: \(error.localizedDescription)")
+        socket.sendText(DeepgramProtocol.error(error.localizedDescription))
+        socket.close(code: 1011, reason: "Transcription failed")
     }
 }

@@ -45,6 +45,10 @@ final class WebSocketConnection {
     private let queue: DispatchQueue
     private var buffer: Data
     private var closed = false
+    private var closing = false
+    private var reading = false
+    /// How long the client gets to answer a close.
+    private static let closeLimit: TimeInterval = 2
 
     /// Accumulates a fragmented message across continuation frames.
     private var fragmentOpcode: WebSocketOpcode?
@@ -64,6 +68,7 @@ final class WebSocketConnection {
     }
 
     func start() {
+        reading = true
         // The leftover bytes may already contain complete frames.
         if drainBuffer() { receive() }
     }
@@ -73,14 +78,23 @@ final class WebSocketConnection {
     }
 
     func close(code: UInt16 = 1000, reason: String = "") {
-        guard !closed else { return }
+        guard !closed, !closing else { return }
         send(WebSocketFraming.close(code: code, reason: reason))
-        // Let the close frame flush before tearing the socket down.
+        closing = true
+        // Dropping a connection with unread audio resets it, and the client loses what was sent last.
+        queue.asyncAfter(deadline: .now() + Self.closeLimit) { self.finish() }
+        if !reading {
+            reading = true
+            receive()
+        }
+    }
+
+    private func answerClose() {
+        send(WebSocketFraming.close(code: 1000, reason: ""))
+        closing = true
         conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
                   completion: .contentProcessed { [weak self] _ in self?.finish() })
     }
-
-    // MARK: - Reading
 
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] data, _, isComplete, error in
@@ -106,8 +120,9 @@ final class WebSocketConnection {
                 frame = try WebSocketFraming.decode(from: &buffer)
             } catch {
                 // A malformed frame is unrecoverable — the stream is desynced.
+                buffer = Data()
                 close(code: 1002, reason: "\(error.localizedDescription)")
-                return false
+                return true
             }
             guard let frame else { return !closed }
             if !handle(frame) { return false }
@@ -117,13 +132,17 @@ final class WebSocketConnection {
 
     /// Returns false when the connection was closed while handling the frame.
     private func handle(_ frame: WebSocketFrame) -> Bool {
+        if closing {
+            if frame.opcode == .close { finish() }
+            return !closed
+        }
         switch frame.opcode {
         case .ping:
             send(WebSocketFraming.encode(opcode: .pong, payload: frame.payload))
         case .pong:
             break
         case .close:
-            close()
+            answerClose()
             return false
         case .text, .binary:
             if frame.isFinal {
@@ -135,7 +154,7 @@ final class WebSocketConnection {
         case .continuation:
             guard let opcode = fragmentOpcode else {
                 close(code: 1002, reason: "Continuation without an opening frame")
-                return false
+                return true
             }
             fragmentPayload.append(frame.payload)
             if frame.isFinal {
@@ -158,10 +177,8 @@ final class WebSocketConnection {
         }
     }
 
-    // MARK: - Writing
-
     private func send(_ data: Data) {
-        guard !closed else { return }
+        guard !closed, !closing else { return }
         conn.send(content: data, completion: .contentProcessed { _ in })
     }
 
