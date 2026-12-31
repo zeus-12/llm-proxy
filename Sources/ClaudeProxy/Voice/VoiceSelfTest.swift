@@ -89,14 +89,17 @@ enum VoiceSelfTest {
     private static func upstreamEnd(_ check: (String, Bool) -> Void) {
         print("VoiceSelfTest — how a Claude session ended")
         func error(_ code: URLSessionWebSocketTask.CloseCode, closeStreamSent: Bool = true,
-                   status: Int? = 101, heardSpeech: Bool = false,
+                   status: Int? = 101, sentAudio: Bool = true, heardSpeech: Bool = false,
                    saysComplete: Bool? = nil) -> VoiceUpstreamError? {
             VoiceUpstreamEnd(closeStreamSent: closeStreamSent, closeCode: code,
-                             httpStatus: status, heardSpeech: heardSpeech,
+                             httpStatus: status, sentAudio: sentAudio, heardSpeech: heardSpeech,
                              saysComplete: saysComplete).error
         }
-        check("1000 after CloseStream is complete", error(.normalClosure) == nil)
-        check("1001 after CloseStream with no speech heard is complete", error(.goingAway) == nil)
+        check("1000 after CloseStream is complete", error(.normalClosure, heardSpeech: true) == nil)
+        check("a close with no text and no word from Claude means the audio wasn't read",
+              error(.goingAway) == .unprocessed && error(.normalClosure) == .unprocessed)
+        check("the same close is complete when no audio was sent", error(.goingAway, sentAudio: false) == nil)
+        check("silence that Claude says it read is complete", error(.goingAway, saysComplete: true) == nil)
         check("1001 after speech is a lost connection",
               error(.goingAway, heardSpeech: true) == .disconnected)
         check("any close before CloseStream is a lost connection",
@@ -111,17 +114,17 @@ enum VoiceSelfTest {
               error(.invalid, closeStreamSent: false, status: 401) == .rejected(status: 401))
 
         check("TranscriptError carries Claude's reason",
-              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit",
+              ClaudeVoiceStream.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit",
                                              "description": "Too many active sessions."])
                   == .refused("Too many active sessions."))
         check("TranscriptError without a description falls back to its code",
-              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit"])
+              ClaudeVoiceStream.refusal(in: ["type": "TranscriptError", "error_code": "rate_limit"])
                   == .refused("rate_limit"))
         check("a plain error message is a refusal",
-              ClaudeVoiceBridge.refusal(in: ["type": "error", "message": "Try later."])
+              ClaudeVoiceStream.refusal(in: ["type": "error", "message": "Try later."])
                   == .refused("Try later."))
         check("transcript text is not a refusal",
-              ClaudeVoiceBridge.refusal(in: ["type": "TranscriptText", "data": "hi"]) == nil)
+              ClaudeVoiceStream.refusal(in: ["type": "TranscriptText", "data": "hi"]) == nil)
     }
 
     /// Builds a client-to-server frame, which RFC 6455 requires to be masked.

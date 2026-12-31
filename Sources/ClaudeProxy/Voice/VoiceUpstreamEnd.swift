@@ -5,6 +5,8 @@ enum VoiceUpstreamError: LocalizedError, Equatable {
     case rejected(status: Int)
     case disconnected
     case stalled
+    case unprocessed
+    case noCredentials(String)
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +18,10 @@ enum VoiceUpstreamError: LocalizedError, Equatable {
             return "The connection to Claude was lost before the transcript was complete."
         case .stalled:
             return "Claude stopped responding before the transcript was complete."
+        case .unprocessed:
+            return "Claude closed the stream without reading the audio."
+        case .noCredentials(let reason):
+            return reason
         }
     }
 }
@@ -25,8 +31,9 @@ struct VoiceUpstreamEnd {
     var closeStreamSent: Bool
     var closeCode: URLSessionWebSocketTask.CloseCode
     var httpStatus: Int?
+    var sentAudio: Bool
     var heardSpeech: Bool
-    /// What Claude's `TranscriptStreamEnd` says. It doesn't always send one.
+    /// What Claude's `TranscriptStreamEnd` says. A stream closed too soon after it opened gets none, and its audio is not read.
     var saysComplete: Bool?
 
     /// nil when the transcript is complete.
@@ -34,15 +41,7 @@ struct VoiceUpstreamEnd {
         if let httpStatus, httpStatus != 101 { return .rejected(status: httpStatus) }
         guard closeStreamSent else { return .disconnected }
         if let saysComplete { return saysComplete ? nil : .disconnected }
-        switch closeCode {
-        case .normalClosure:
-            return nil
-        // Claude closes this way on short or silent audio, often with no `TranscriptStreamEnd`.
-        // Its server going away before any text looks the same, so that can pass for silence.
-        case .goingAway where !heardSpeech:
-            return nil
-        default:
-            return .disconnected
-        }
+        if !heardSpeech, [.normalClosure, .goingAway].contains(closeCode) { return sentAudio ? .unprocessed : nil }
+        return closeCode == .normalClosure ? nil : .disconnected
     }
 }
